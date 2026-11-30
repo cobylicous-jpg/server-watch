@@ -1,0 +1,84 @@
+# SERVER-DOWN WATCH (#422b, owner 21:44 via TM #15207 / #15213) — lives in the PUBLIC repo server-watch (free minutes).
+# Every 5 min: GET the health URL 3 tries, 40 s apart. All 3 fail → ring the Task Manager doorbell ONCE per outage;
+# the first good check after an outage rings once more ('back').
+# This file shows nothing about the server: all 3 values are repo SECRETS the owner pastes (we never see them):
+#   HEALTH_URL          = the server's public /health address
+#   ROUTINE_FIRE_URL_TM = the full fire URL shown next to the token on the TM doorbell routine
+#   ROUTINE_TOKEN_TM    = the API-trigger token of that routine
+# State (up / down) is carried between runs in the Actions cache.
+# Keep-alive: GitHub turns off schedules in a repo with no activity for 60 days, so about every 25 days
+# the job commits one small file (.keepalive) to keep the watch running.
+name: server-watch
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch: {}
+concurrency:
+  group: server-watch
+  cancel-in-progress: false
+permissions:
+  contents: write
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Restore last state
+        uses: actions/cache/restore@v4
+        with:
+          path: .srvwatch
+          key: srvwatch-${{ github.run_id }}
+          restore-keys: srvwatch-
+      - name: Check health and ring TM on a change
+        env:
+          HEALTH_URL: ${{ secrets.HEALTH_URL }}
+          ROUTINE_FIRE_URL_TM: ${{ secrets.ROUTINE_FIRE_URL_TM }}
+          ROUTINE_TOKEN_TM: ${{ secrets.ROUTINE_TOKEN_TM }}
+        run: |
+          if [ -z "$HEALTH_URL" ]; then echo "HEALTH_URL secret not set — nothing to check"; exit 0; fi
+          mkdir -p .srvwatch
+          last=$(cat .srvwatch/state 2>/dev/null || echo up)
+          ok=no
+          for i in 1 2 3; do
+            if curl -fsS -m 20 "$HEALTH_URL" 2>/dev/null | grep -q '"ok": *true'; then ok=yes; break; fi
+            [ "$i" -lt 3 ] && sleep 40
+          done
+          now=$(TZ=America/New_York date '+%a %H:%M ET')
+          fire() {
+            if [ -z "$ROUTINE_FIRE_URL_TM" ] || [ -z "$ROUTINE_TOKEN_TM" ]; then echo "ring secrets not set — cannot ring TM"; return 0; fi
+            code=$(curl -sS -o /tmp/fire.json -w '%{http_code}' -X POST "$ROUTINE_FIRE_URL_TM" \
+              -H "Authorization: Bearer $ROUTINE_TOKEN_TM" -H "anthropic-version: 2026-10-21" -H "Content-Type: application/json" \
+              -d "{\"text\": \"$1\"}")
+            echo "ring → HTTP $code"
+          }
+          if [ "$ok" = no ] && [ "$last" = up ]; then
+            fire "🔴 SERVER UNREACHABLE (GitHub check $now): health failed 3 times, 40 s apart. Check the droplet / app; this rings once per outage."
+            echo down > .srvwatch/state
+          elif [ "$ok" = yes ] && [ "$last" = down ]; then
+            fire "✅ SERVER BACK (GitHub check $now): health answers again."
+            echo up > .srvwatch/state
+          else
+            echo "$ok" | sed 's/yes/up/;s/no/down/' > .srvwatch/state
+          fi
+          echo "state: last=$last now=$(cat .srvwatch/state) health_ok=$ok"
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .srvwatch
+          key: srvwatch-${{ github.run_id }}
+      - name: Monthly keep-alive (stops GitHub turning the schedule off)
+        if: github.event_name == 'schedule'
+        uses: actions/checkout@v4
+        with:
+          path: repo
+          fetch-depth: 0
+      - name: Commit keep-alive when the last one is 25+ days old
+        if: github.event_name == 'schedule'
+        run: |
+          cd repo
+          lastka=$(git log -1 --format=%ct -- .keepalive 2>/dev/null); lastka=${lastka:-0}
+          [ $(( $(date -u +%s) - lastka )) -ge 2160000 ] || { echo "keep-alive not due"; exit 0; }
+          date -u +%FT%TZ > .keepalive
+          git config user.name "server-watch"; git config user.email "server-watch@users.noreply.github.com"
+          git add .keepalive && git commit -m "keep-alive" && git push || echo "keep-alive push skipped"
